@@ -13,7 +13,8 @@ import { io } from "socket.io-client";
 
 import { calculateIndicators } from "../utils/indicatorEngine";
 
-const SERVER = "http://localhost:5005";
+const SERVER =
+  process.env.NEXT_PUBLIC_SERVER_URL || "http://localhost:5005";
 
 function formatIST(time) {
   if (typeof time !== "number") return "";

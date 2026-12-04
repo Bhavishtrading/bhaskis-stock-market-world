@@ -5,7 +5,8 @@ import { useEffect, useState } from "react";
 import { io } from "socket.io-client";
 import NiftyChart from "./NiftyChart";
 
-const SERVER = "http://localhost:5005";
+const SERVER =
+  process.env.NEXT_PUBLIC_SERVER_URL || "http://localhost:5005";
 
 const fmt = (n) =>
   n != null && Number.isFinite(Number(n))
