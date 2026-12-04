@@ -1,0 +1,31 @@
+{
+  "name": "bhaskis-stock-market-world",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently \"npm run server\" \"npm run web\"",
+    "web": "next dev -p 3005",
+    "server": "node server/index.js",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "concurrently": "^9.1.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "kiteconnect": "^5.0.1",
+    "lightweight-charts": "^5.0.9",
+    "next": "16.2.10",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "smartapi-javascript": "^1.0.27",
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.1"
+  },
+  "devDependencies": {
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.5.1",
+    "tailwindcss": "^3.4.17"
+  }
+}
