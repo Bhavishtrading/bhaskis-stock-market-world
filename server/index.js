@@ -20,16 +20,33 @@ const IST_OFFSET = 330 * 60;
 const SESSION_START = 9 * 60 + 15;
 const SESSION_END = 15 * 60 + 30;
 
-app.use(cors({ origin: "https://bhaskis-stock-market-world.vercel.app" }));
+app.use(
+  cors({
+    origin: [
+      "http://localhost:3005",
+      "https://bhaskis-stock-market-world.vercel.app",
+    ],
+  })
+);
+
 app.use(express.json());
 
 const io = new Server(server, {
-  cors: { origin: "https://bhaskis-stock-market-world.vercel.app" },
+  cors: {
+    origin: [
+      "http://localhost:3005",
+      "https://bhaskis-stock-market-world.vercel.app",
+    ],
+  },
 });
 
 let angelSocket = null;
 let latestPrice = null;
 let latestTickTime = null;
+let angelConnecting = false;
+let lastReconnectAttempt = 0;
+let angelLastTickAt = 0;
+let angelConnectedAt = 0;
 let currentCandle = null;
 
 let dailyStats = {
