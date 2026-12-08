@@ -18,16 +18,23 @@ const fmt = (n) =>
 
 export default function Dashboard() {
   const [quote, setQuote] = useState(null);
-  const [status, setStatus] = useState("Connecting");
+  const [status, setStatus] = useState("Checking");
   const [timeframe, setTimeframe] = useState("5minute");
   const [error, setError] = useState("");
+
+  const [totp, setTotp] = useState("");
+  const [connecting, setConnecting] = useState(false);
+  const [connectMessage, setConnectMessage] = useState("");
 
   useEffect(() => {
     let active = true;
 
     async function loadSnapshot() {
       try {
-        const response = await fetch(`${SERVER}/api/snapshot`);
+        const response = await fetch(`${SERVER}/api/snapshot`, {
+          cache: "no-store",
+        });
+
         const data = await response.json();
 
         if (!response.ok) {
@@ -41,6 +48,9 @@ export default function Dashboard() {
         }
       } catch (err) {
         if (active) {
+          setStatus((previous) =>
+            previous === "Connected" ? previous : "Not Connected"
+          );
           setError(err.message);
         }
       }
@@ -48,24 +58,30 @@ export default function Dashboard() {
 
     loadSnapshot();
 
+    // Check live snapshot periodically
+    const snapshotTimer = setInterval(loadSnapshot, 5000);
+
     const socket = io(SERVER, {
       transports: ["websocket", "polling"],
       reconnection: true,
     });
 
     socket.on("connect", () => {
-      if (active) setStatus("Connected");
+      if (active) {
+        setError("");
+      }
     });
 
     socket.on("connect_error", (err) => {
       if (active) {
-        setStatus("Reconnecting");
-        setError(err.message);
+        setError(`Backend connection: ${err.message}`);
       }
     });
 
     socket.on("disconnect", () => {
-      if (active) setStatus("Reconnecting");
+      if (active && !quote) {
+        setStatus("Reconnecting");
+      }
     });
 
     socket.on("market:quote", (data) => {
@@ -82,9 +98,80 @@ export default function Dashboard() {
 
     return () => {
       active = false;
+      clearInterval(snapshotTimer);
       socket.disconnect();
     };
   }, []);
+
+  async function connectAngelOne(event) {
+    event.preventDefault();
+
+    if (!/^\d{6}$/.test(totp)) {
+      setConnectMessage("Please enter a valid 6-digit TOTP.");
+      return;
+    }
+
+    setConnecting(true);
+    setError("");
+    setConnectMessage("Connecting to Angel One...");
+    setStatus("Connecting");
+
+    try {
+      const response = await fetch(`${SERVER}/api/angel/connect`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ totp }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok || data.success === false) {
+        throw new Error(data.message || data.error || "Angel One connection failed.");
+      }
+
+      setTotp("");
+      setConnectMessage(
+        data.message || "Angel One login successful. Waiting for live NIFTY data..."
+      );
+
+      // Check whether the live price has arrived.
+      let receivedPrice = false;
+
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+
+        const snapshotResponse = await fetch(`${SERVER}/api/snapshot`, {
+          cache: "no-store",
+        });
+
+        const snapshot = await snapshotResponse.json();
+
+        if (snapshotResponse.ok && snapshot.lastPrice != null) {
+          setQuote(snapshot);
+          setStatus("Connected");
+          setError("");
+          setConnectMessage("Angel One connected. NIFTY live data received.");
+          receivedPrice = true;
+          break;
+        }
+      }
+
+      if (!receivedPrice) {
+        setStatus("Waiting for live data");
+        setConnectMessage(
+          "Login request accepted, but NIFTY live price has not arrived yet. Please check during market hours."
+        );
+      }
+    } catch (err) {
+      setStatus("Not Connected");
+      setConnectMessage("");
+      setError(err.message);
+    } finally {
+      setConnecting(false);
+    }
+  }
 
   const change =
     quote?.lastPrice != null && quote?.previousClose != null
@@ -125,6 +212,63 @@ export default function Dashboard() {
             {status}
           </div>
         </header>
+
+        {/* Angel One Connection */}
+        <section className="card mb-5 p-4 md:p-5">
+          <div className="mb-3">
+            <h2 className="text-lg font-semibold">
+              Angel One Connection
+            </h2>
+
+            <p className="muted mt-1 text-xs">
+              Enter your current 6-digit authenticator code to connect the live feed.
+            </p>
+          </div>
+
+          <form
+            onSubmit={connectAngelOne}
+            className="flex flex-wrap items-end gap-3"
+          >
+            <div className="w-full max-w-xs">
+              <label
+                htmlFor="angel-totp"
+                className="mb-2 block text-xs font-semibold text-slate-300"
+              >
+                ANGEL ONE TOTP
+              </label>
+
+              <input
+                id="angel-totp"
+                type="password"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                pattern="[0-9]{6}"
+                placeholder="Enter 6-digit TOTP"
+                value={totp}
+                onChange={(event) =>
+                  setTotp(event.target.value.replace(/\D/g, "").slice(0, 6))
+                }
+                disabled={connecting}
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-4 py-3 text-white outline-none focus:border-cyan-500"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={connecting || totp.length !== 6}
+              className="rounded-lg bg-cyan-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {connecting ? "Connecting..." : "Connect Angel One"}
+            </button>
+          </form>
+
+          {connectMessage && (
+            <p className="mt-3 text-sm text-cyan-300">
+              {connectMessage}
+            </p>
+          )}
+        </section>
 
         {error && (
           <div className="mb-4 rounded-lg border border-rose-800 bg-rose-950/40 p-3 text-sm text-rose-300">

@@ -10,12 +10,12 @@ import {
   createSeriesMarkers,
 } from "lightweight-charts";
 import { io } from "socket.io-client";
-
 import { calculateIndicators } from "../utils/indicatorEngine";
 
 const SERVER =
   process.env.NEXT_PUBLIC_SERVER_URL || "http://localhost:5005";
 
+// IST TIME HELPERS
 function formatIST(time) {
   if (typeof time !== "number") return "";
 
@@ -27,6 +27,25 @@ function formatIST(time) {
   });
 }
 
+function getISTDate(time) {
+  if (typeof time !== "number") return "";
+
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(time * 1000));
+
+  const values = {};
+  parts.forEach((part) => {
+    values[part.type] = part.value;
+  });
+
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+// PREPARE CANDLES
 function prepareCandles(candles) {
   const unique = new Map();
 
@@ -72,20 +91,37 @@ export default function NiftyChart({ timeframe }) {
 
   const [message, setMessage] = useState("Loading candles...");
 
+  // All indicators ON by default
   const [showEMA9, setShowEMA9] = useState(true);
   const [showEMA20, setShowEMA20] = useState(true);
   const [showEMA200, setShowEMA200] = useState(true);
   const [showAlphaTrend, setShowAlphaTrend] = useState(true);
   const [showSignals, setShowSignals] = useState(true);
 
-  // RECALCULATE INDICATORS
-  function updateIndicators(candles) {
-    if (!candles.length) return;
+  // UPDATE INDICATORS
+  function updateIndicators(allCandles) {
+    if (!allCandles.length) return;
 
-    const indicators = calculateIndicators(candles);
+    // Calculate with complete historical candles
+    const indicators = calculateIndicators(allCandles);
 
+    const latestCandle = allCandles[allCandles.length - 1];
+    const latestDate = getISTDate(latestCandle.time);
+
+    // Display latest trading date only
+    const todayCandles = allCandles.filter(
+      (candle) => getISTDate(candle.time) === latestDate
+    );
+
+    const todayIndicators = indicators.filter(
+      (item) => getISTDate(Number(item.time)) === latestDate
+    );
+
+    seriesRef.current?.setData(todayCandles);
+
+    // EMA 9
     ema9Ref.current?.setData(
-      indicators
+      todayIndicators
         .filter((item) => item.ema9 != null)
         .map((item) => ({
           time: item.time,
@@ -93,8 +129,9 @@ export default function NiftyChart({ timeframe }) {
         }))
     );
 
+    // EMA 20
     ema20Ref.current?.setData(
-      indicators
+      todayIndicators
         .filter((item) => item.ema20 != null)
         .map((item) => ({
           time: item.time,
@@ -102,8 +139,9 @@ export default function NiftyChart({ timeframe }) {
         }))
     );
 
+    // EMA 200
     ema200Ref.current?.setData(
-      indicators
+      todayIndicators
         .filter((item) => item.ema200 != null)
         .map((item) => ({
           time: item.time,
@@ -111,25 +149,53 @@ export default function NiftyChart({ timeframe }) {
         }))
     );
 
-    const alphaData = indicators
-      .filter((item) => item.alphaTrend != null)
-      .map((item) => ({
-        time: item.time,
-        value: item.alphaTrend,
-        color: item.alphaBullish ? "#06b6d4" : "#f97316",
-      }));
+    // AlphaTrend
+    alphaTrendRef.current?.setData(
+      todayIndicators
+        .filter((item) => item.alphaTrend != null)
+        .map((item) => ({
+          time: item.time,
+          value: item.alphaTrend,
+          color: item.alphaBullish ? "#06b6d4" : "#f97316",
+        }))
+    );
 
-    alphaTrendRef.current?.setData(alphaData);
+    // BUY / SELL display filtering
+    const rawSignals = todayIndicators.filter(
+      (item) => item.buySignal || item.sellSignal
+    );
 
-    const signalMarkers = indicators
-      .filter((item) => item.buySignal || item.sellSignal)
-      .map((item) => ({
-        time: item.time,
-        position: item.buySignal ? "belowBar" : "aboveBar",
-        color: item.buySignal ? "#16a34a" : "#dc2626",
-        shape: item.buySignal ? "arrowUp" : "arrowDown",
-        text: item.buySignal ? "BUY" : "SELL",
-      }));
+    const filteredSignals = [];
+    let previousSignalIndex = -10;
+    let previousSignalType = "";
+
+    rawSignals.forEach((item) => {
+      const signalType = item.buySignal ? "BUY" : "SELL";
+
+      const candleIndex = todayCandles.findIndex(
+        (candle) => candle.time === item.time
+      );
+
+      if (candleIndex < 0) return;
+
+      const sameDirection = signalType === previousSignalType;
+      const tooClose = candleIndex - previousSignalIndex < 3;
+
+      if (sameDirection && tooClose) return;
+
+      filteredSignals.push(item);
+      previousSignalIndex = candleIndex;
+      previousSignalType = signalType;
+    });
+
+    const signalMarkers = filteredSignals.map((item) => ({
+      time: item.time,
+      position: item.buySignal ? "belowBar" : "aboveBar",
+      color: item.buySignal ? "#16a34a" : "#dc2626",
+      shape: "circle",
+      text: item.buySignal ? "BUY" : "SELL",
+      size: 2,
+    }));
 
     currentMarkersRef.current = signalMarkers;
 
@@ -154,6 +220,11 @@ export default function NiftyChart({ timeframe }) {
         textColor: "#1e293b",
       },
 
+      localization: {
+        locale: "en-IN",
+        timeFormatter: (time) => formatIST(time),
+      },
+
       grid: {
         vertLines: { color: "#e2e8f0" },
         horzLines: { color: "#e2e8f0" },
@@ -168,8 +239,8 @@ export default function NiftyChart({ timeframe }) {
         timeVisible: true,
         secondsVisible: false,
         visible: true,
-        rightOffset: 2,
-        barSpacing: 8,
+        rightOffset: 3,
+        barSpacing: 10,
         tickMarkFormatter: (time) => formatIST(time),
       },
 
@@ -260,18 +331,16 @@ export default function NiftyChart({ timeframe }) {
 
       chartRef.current = null;
       seriesRef.current = null;
-
       ema9Ref.current = null;
       ema20Ref.current = null;
       ema200Ref.current = null;
       alphaTrendRef.current = null;
-
       markersRef.current = null;
       currentMarkersRef.current = [];
     };
   }, []);
 
-  // LOAD HISTORICAL DATA + ANGEL ONE LIVE DATA
+  // LOAD HISTORY + LIVE DATA
   useEffect(() => {
     let cancelled = false;
     let socket = null;
@@ -294,23 +363,22 @@ export default function NiftyChart({ timeframe }) {
         const data = await response.json();
 
         if (!response.ok) {
-          throw new Error(data.error || "Unable to load historical candles");
+          throw new Error(
+            data.error || "Unable to load historical candles"
+          );
         }
 
         if (cancelled || !seriesRef.current) return;
 
-        const candles = prepareCandles(data.candles);
+        candlesRef.current = prepareCandles(data.candles);
 
-        candlesRef.current = candles;
-
-        if (candles.length > 0) {
-          seriesRef.current.setData(candles);
-          updateIndicators(candles);
-
+        if (candlesRef.current.length > 0) {
+          updateIndicators(candlesRef.current);
           chartRef.current?.timeScale().fitContent();
+          setMessage("Historical candles loaded. Waiting for live feed...");
+        } else {
+          setMessage("No historical candles available.");
         }
-
-        setMessage("Connecting to Angel One live feed...");
 
         socket = io(SERVER, {
           transports: ["websocket", "polling"],
@@ -323,7 +391,7 @@ export default function NiftyChart({ timeframe }) {
 
         socket.on("connect", () => {
           if (!cancelled) {
-            setMessage("Waiting for Angel One live candles...");
+            setMessage("Connected to live feed. Waiting for market ticks...");
           }
         });
 
@@ -363,20 +431,15 @@ export default function NiftyChart({ timeframe }) {
             } else {
               previousCandles.push(candle);
             }
-
-            seriesRef.current.update(candle);
           } else {
-            const merged = prepareCandles([
+            candlesRef.current = prepareCandles([
               ...previousCandles,
               candle,
             ]);
-
-            candlesRef.current = merged;
-            seriesRef.current.setData(merged);
           }
 
           updateIndicators(candlesRef.current);
-          setMessage("");
+          setMessage("Live candle received from Angel One.");
         });
 
         socket.on("disconnect", () => {
@@ -409,7 +472,7 @@ export default function NiftyChart({ timeframe }) {
     };
   }, [timeframe]);
 
-  // EMA VISIBILITY
+  // INDICATOR VISIBILITY
   useEffect(() => {
     ema9Ref.current?.applyOptions({ visible: showEMA9 });
   }, [showEMA9]);
@@ -422,32 +485,26 @@ export default function NiftyChart({ timeframe }) {
     ema200Ref.current?.applyOptions({ visible: showEMA200 });
   }, [showEMA200]);
 
-  // ALPHATREND VISIBILITY
   useEffect(() => {
     alphaTrendRef.current?.applyOptions({
       visible: showAlphaTrend,
     });
   }, [showAlphaTrend]);
 
-  // BUY / SELL VISIBILITY
   useEffect(() => {
     markersRef.current?.setMarkers(
       showSignals ? currentMarkersRef.current : []
     );
   }, [showSignals]);
 
+  // UI
   return (
-    <div className="relative rounded-lg bg-white">
+    <div className="rounded-lg bg-white">
+      {/* CHART: No loading overlay */}
       <div ref={hostRef} className="w-full" />
 
-      {message && (
-        <div className="absolute inset-0 grid place-items-center bg-white/80 px-4 text-center text-sm text-slate-700">
-          {message}
-        </div>
-      )}
-
-      {/* INDICATOR CONTROLS */}
-      <div className="flex flex-wrap items-center gap-5 border-t border-slate-200 bg-white px-4 py-3 text-sm font-semibold">
+      {/* INDICATOR CHECKBOXES */}
+      <div className="relative z-20 flex flex-wrap items-center gap-5 border-t border-slate-200 bg-white px-4 py-3 text-sm font-semibold">
         <label className="flex cursor-pointer items-center gap-2 text-yellow-600">
           <input
             type="checkbox"
@@ -492,6 +549,11 @@ export default function NiftyChart({ timeframe }) {
           />
           BUY / SELL
         </label>
+      </div>
+
+      {/* STATUS BELOW CHART - DOES NOT COVER CANDLES */}
+      <div className="border-t border-slate-100 bg-white px-4 py-2 text-xs text-slate-500">
+        {message}
       </div>
     </div>
   );
