@@ -1,4 +1,4 @@
-
+﻿
 "use client";
 
 import { useEffect, useRef, useState } from "react";
@@ -11,6 +11,7 @@ import {
 } from "lightweight-charts";
 import { io } from "socket.io-client";
 import { calculateIndicators } from "../utils/indicatorEngine";
+import { calculateAVRTrend } from "../src/utils/avrTrendEngine";
 
 const SERVER =
   process.env.NEXT_PUBLIC_SERVER_URL || "http://localhost:5005";
@@ -83,37 +84,56 @@ export default function NiftyChart({ timeframe }) {
   const ema20Ref = useRef(null);
   const ema200Ref = useRef(null);
   const alphaTrendRef = useRef(null);
+  const avrTrendRef = useRef(null);
   const markersRef = useRef(null);
 
   const candlesRef = useRef([]);
   const currentMarkersRef = useRef([]);
   const socketRef = useRef(null);
 
+  const alertedSignalKeysRef = useRef(new Set());
+  const alertedAVRKeysRef = useRef(new Set());
+
+  const showSignalsRef = useRef(true);
+  const showAVRRef = useRef(true);
+
   const [message, setMessage] = useState("Loading candles...");
 
-  // All indicators ON by default
+  // Existing indicators
   const [showEMA9, setShowEMA9] = useState(true);
   const [showEMA20, setShowEMA20] = useState(true);
   const [showEMA200, setShowEMA200] = useState(true);
   const [showAlphaTrend, setShowAlphaTrend] = useState(true);
   const [showSignals, setShowSignals] = useState(true);
 
+  // AVR visibility
+  const [showAVR, setShowAVR] = useState(true);
+  const [avrStatus, setAvrStatus] = useState("WAIT");
+  const [avrRSI, setAvrRSI] = useState("--");
+
   // UPDATE INDICATORS
   function updateIndicators(allCandles) {
     if (!allCandles.length) return;
 
-    // Calculate with complete historical candles
+    // Existing indicator engine
     const indicators = calculateIndicators(allCandles);
+
+    // AVR engine
+    const avrIndicators = calculateAVRTrend(allCandles);
 
     const latestCandle = allCandles[allCandles.length - 1];
     const latestDate = getISTDate(latestCandle.time);
 
-    // Display latest trading date only
+    // Latest trading date only
     const todayCandles = allCandles.filter(
       (candle) => getISTDate(candle.time) === latestDate
     );
 
     const todayIndicators = indicators.filter(
+      (item) => getISTDate(Number(item.time)) === latestDate
+    );
+
+    const todayAVR = avrIndicators.filter(
       (item) => getISTDate(Number(item.time)) === latestDate
     );
 
@@ -160,7 +180,46 @@ export default function NiftyChart({ timeframe }) {
         }))
     );
 
-    // BUY / SELL display filtering
+    // AVR THREE COLOUR TREND
+    avrTrendRef.current?.setData(
+      todayAVR
+        .filter(
+          (item) =>
+            item.atrTrendLine != null &&
+            Number.isFinite(item.atrTrendLine)
+        )
+        .map((item) => ({
+          time: item.time,
+          value: item.atrTrendLine,
+          color:
+            item.smartColor === "green"
+              ? "#16a34a"
+              : item.smartColor === "red"
+                ? "#dc2626"
+                : "#eab308",
+        }))
+    );
+
+    // AVR STATUS
+    const latestAVR = todayAVR[todayAVR.length - 1];
+
+    if (latestAVR) {
+      setAvrStatus(
+        latestAVR.smartColor === "green"
+          ? "BULLISH"
+          : latestAVR.smartColor === "red"
+            ? "BEARISH"
+            : "WAIT"
+      );
+
+      setAvrRSI(
+        latestAVR.rsi == null
+          ? "--"
+          : latestAVR.rsi.toFixed(2)
+      );
+    }
+
+    // EXISTING BUY / SELL DISPLAY FILTERING
     const rawSignals = todayIndicators.filter(
       (item) => item.buySignal || item.sellSignal
     );
@@ -197,11 +256,24 @@ export default function NiftyChart({ timeframe }) {
       size: 2,
     }));
 
-    currentMarkersRef.current = signalMarkers;
+    // AVR SMART CE / PE MARKERS
+    const avrMarkers = todayAVR
+      .filter((item) => item.smartCE || item.smartPE)
+      .map((item) => ({
+        time: item.time,
+        position: item.smartCE ? "belowBar" : "aboveBar",
+        color: item.smartCE ? "#15803d" : "#b91c1c",
+        shape: "arrow",
+        text: item.smartCE ? "SMART CE" : "SMART PE",
+        size: 2,
+      }));
 
-    markersRef.current?.setMarkers(
-      showSignals ? signalMarkers : []
-    );
+    currentMarkersRef.current = [
+      ...(showSignalsRef.current ? signalMarkers : []),
+      ...(showAVRRef.current ? avrMarkers : []),
+    ].sort((a, b) => a.time - b.time);
+
+    markersRef.current?.setMarkers(currentMarkersRef.current);
   }
 
   // CREATE CHART
@@ -305,6 +377,15 @@ export default function NiftyChart({ timeframe }) {
       priceLineVisible: false,
     });
 
+    // AVR TREND LINE
+    const avrTrend = chart.addSeries(LineSeries, {
+      color: "#eab308",
+      lineWidth: 3,
+      title: "AVR Smart Trend",
+      lastValueVisible: true,
+      priceLineVisible: false,
+    });
+
     chartRef.current = chart;
     seriesRef.current = candleSeries;
 
@@ -312,6 +393,7 @@ export default function NiftyChart({ timeframe }) {
     ema20Ref.current = ema20;
     ema200Ref.current = ema200;
     alphaTrendRef.current = alphaTrend;
+    avrTrendRef.current = avrTrend;
 
     markersRef.current = createSeriesMarkers(candleSeries, []);
 
@@ -335,6 +417,7 @@ export default function NiftyChart({ timeframe }) {
       ema20Ref.current = null;
       ema200Ref.current = null;
       alphaTrendRef.current = null;
+      avrTrendRef.current = null;
       markersRef.current = null;
       currentMarkersRef.current = [];
     };
@@ -442,6 +525,113 @@ export default function NiftyChart({ timeframe }) {
           setMessage("Live candle received from Angel One.");
         });
 
+        // CLOSED CANDLE ALERT PROCESSING
+        socket.on("market:candle:closed", (closedCandle) => {
+          if (cancelled) return;
+
+          try {
+            const closedTime = Number(closedCandle?.time);
+            const allCandles = candlesRef.current;
+
+            if (!Number.isFinite(closedTime) || !allCandles.length) return;
+
+            const lastCandle = allCandles[allCandles.length - 1];
+
+            if (Number(lastCandle?.time) !== closedTime) return;
+
+            // EXISTING BUY / SELL ALERT LOGIC
+            const indicators = calculateIndicators(allCandles);
+            const latestDate = getISTDate(closedTime);
+
+            const todayCandles = allCandles.filter(
+              (c) => getISTDate(c.time) === latestDate
+            );
+
+            const todayIndicators = indicators.filter(
+              (item) => getISTDate(Number(item.time)) === latestDate
+            );
+
+            const rawSignals = todayIndicators.filter(
+              (item) => item.buySignal || item.sellSignal
+            );
+
+            const filteredSignals = [];
+            let previousSignalIndex = -10;
+            let previousSignalType = "";
+
+            rawSignals.forEach((item) => {
+              const signalType = item.buySignal ? "BUY" : "SELL";
+
+              const candleIndex = todayCandles.findIndex(
+                (c) => c.time === item.time
+              );
+
+              if (candleIndex < 0) return;
+
+              const sameDirection = signalType === previousSignalType;
+              const tooClose = candleIndex - previousSignalIndex < 3;
+
+              if (sameDirection && tooClose) return;
+
+              filteredSignals.push(item);
+              previousSignalIndex = candleIndex;
+              previousSignalType = signalType;
+            });
+
+            const signalItem = filteredSignals.find(
+              (item) => Number(item.time) === closedTime
+            );
+
+            if (signalItem?.signal) {
+              const alert = signalItem.signal;
+              const alertKey = `${alert.signal}:${alert.time}`;
+
+              if (!alertedSignalKeysRef.current.has(alertKey)) {
+                alertedSignalKeysRef.current.add(alertKey);
+                socket.emit("alerts:signal", alert);
+                console.log("Existing closed candle signal:", alert);
+              }
+            }
+
+            // AVR SMART CE / PE ALERT LOGIC
+            const avrResults = calculateAVRTrend(allCandles);
+
+            const avrItem = avrResults.find(
+              (item) => Number(item.time) === closedTime
+            );
+
+            if (!avrItem) return;
+
+            if (avrItem.smartCE || avrItem.smartPE) {
+              const signal = avrItem.smartCE ? "BUY" : "SELL";
+
+              const alertKey = `AVR:${signal}:${closedTime}`;
+
+              if (!alertedAVRKeysRef.current.has(alertKey)) {
+                alertedAVRKeysRef.current.add(alertKey);
+
+                const avrAlert = {
+                  signal,
+                  time: closedTime,
+                  price: Number(lastCandle.close),
+                  strategy: "AVR",
+                  strategyName: "AVR PRO V3.0",
+                  smartSignal: avrItem.smartCE ? "SMART CE" : "SMART PE",
+                  smartColor: avrItem.smartColor,
+                  rsi: avrItem.rsi,
+                  source: "AVR",
+                };
+
+                socket.emit("alerts:signal", avrAlert);
+
+                console.log("AVR closed candle signal:", avrAlert);
+              }
+            }
+          } catch (error) {
+            console.error("Closed candle alert processing error:", error);
+          }
+        });
+
         socket.on("disconnect", () => {
           if (!cancelled) {
             setMessage("Angel One disconnected. Reconnecting...");
@@ -492,16 +682,86 @@ export default function NiftyChart({ timeframe }) {
   }, [showAlphaTrend]);
 
   useEffect(() => {
-    markersRef.current?.setMarkers(
-      showSignals ? currentMarkersRef.current : []
+    showSignalsRef.current = showSignals;
+
+    const avrMarkers = currentMarkersRef.current.filter(
+      (marker) =>
+        marker.text === "SMART CE" || marker.text === "SMART PE"
     );
+
+    const existingMarkers = currentMarkersRef.current.filter(
+      (marker) =>
+        marker.text === "BUY" || marker.text === "SELL"
+    );
+
+    markersRef.current?.setMarkers([
+      ...(showSignals ? existingMarkers : []),
+      ...(showAVRRef.current ? avrMarkers : []),
+    ].sort((a, b) => a.time - b.time));
   }, [showSignals]);
+
+  useEffect(() => {
+    showAVRRef.current = showAVR;
+
+    avrTrendRef.current?.applyOptions({
+      visible: showAVR,
+    });
+
+    const avrMarkers = currentMarkersRef.current.filter(
+      (marker) =>
+        marker.text === "SMART CE" || marker.text === "SMART PE"
+    );
+
+    const existingMarkers = currentMarkersRef.current.filter(
+      (marker) =>
+        marker.text === "BUY" || marker.text === "SELL"
+    );
+
+    markersRef.current?.setMarkers([
+      ...(showSignalsRef.current ? existingMarkers : []),
+      ...(showAVR ? avrMarkers : []),
+    ].sort((a, b) => a.time - b.time));
+  }, [showAVR]);
 
   // UI
   return (
     <div className="rounded-lg bg-white">
-      {/* CHART: No loading overlay */}
       <div ref={hostRef} className="w-full" />
+
+      {/* AVR STATUS PANEL */}
+      <div className="flex flex-wrap items-center gap-4 border-t border-slate-200 bg-slate-50 px-4 py-3 text-sm">
+        <span className="font-bold text-slate-700">
+          AVR PRO V3.0
+        </span>
+
+        <span
+          className={`rounded px-3 py-1 font-bold ${
+            avrStatus === "BULLISH"
+              ? "bg-green-100 text-green-700"
+              : avrStatus === "BEARISH"
+                ? "bg-red-100 text-red-700"
+                : "bg-yellow-100 text-yellow-700"
+          }`}
+        >
+          {avrStatus}
+        </span>
+
+        <span className="text-slate-600">
+          RSI: {avrRSI}
+        </span>
+
+        <span className="text-green-700 font-semibold">
+          SMART CE
+        </span>
+
+        <span className="text-red-700 font-semibold">
+          SMART PE
+        </span>
+
+        <span className="text-yellow-600 font-semibold">
+          WAIT
+        </span>
+      </div>
 
       {/* INDICATOR CHECKBOXES */}
       <div className="relative z-20 flex flex-wrap items-center gap-5 border-t border-slate-200 bg-white px-4 py-3 text-sm font-semibold">
@@ -549,9 +809,18 @@ export default function NiftyChart({ timeframe }) {
           />
           BUY / SELL
         </label>
+
+        <label className="flex cursor-pointer items-center gap-2 text-purple-700">
+          <input
+            type="checkbox"
+            checked={showAVR}
+            onChange={(e) => setShowAVR(e.target.checked)}
+          />
+          AVR PRO
+        </label>
       </div>
 
-      {/* STATUS BELOW CHART - DOES NOT COVER CANDLES */}
+      {/* STATUS BELOW CHART */}
       <div className="border-t border-slate-100 bg-white px-4 py-2 text-xs text-slate-500">
         {message}
       </div>

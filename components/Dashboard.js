@@ -21,6 +21,7 @@ export default function Dashboard() {
   const [status, setStatus] = useState("Checking");
   const [timeframe, setTimeframe] = useState("5minute");
   const [error, setError] = useState("");
+  const [alerts, setAlerts] = useState([]);
 
   const [totp, setTotp] = useState("");
   const [connecting, setConnecting] = useState(false);
@@ -96,6 +97,23 @@ export default function Dashboard() {
       setError("");
     });
 
+    // Receive confirmed market alerts from backend
+    socket.on("market:alert", (data) => {
+      if (!active || !data) return;
+
+      setAlerts((previous) => {
+        const exists = previous.some(
+          (item) =>
+            item.signal === data.signal &&
+            Number(item.time) === Number(data.time)
+        );
+
+        if (exists) return previous;
+
+        return [data, ...previous].slice(0, 10);
+      });
+    });
+
     return () => {
       active = false;
       clearInterval(snapshotTimer);
@@ -128,12 +146,17 @@ export default function Dashboard() {
       const data = await response.json();
 
       if (!response.ok || data.success === false) {
-        throw new Error(data.message || data.error || "Angel One connection failed.");
+        throw new Error(
+          data.message ||
+            data.error ||
+            "Angel One connection failed."
+        );
       }
 
       setTotp("");
       setConnectMessage(
-        data.message || "Angel One login successful. Waiting for live NIFTY data..."
+        data.message ||
+          "Angel One login successful. Waiting for live NIFTY data..."
       );
 
       // Check whether the live price has arrived.
@@ -142,9 +165,12 @@ export default function Dashboard() {
       for (let attempt = 0; attempt < 10; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 2000));
 
-        const snapshotResponse = await fetch(`${SERVER}/api/snapshot`, {
-          cache: "no-store",
-        });
+        const snapshotResponse = await fetch(
+          `${SERVER}/api/snapshot`,
+          {
+            cache: "no-store",
+          }
+        );
 
         const snapshot = await snapshotResponse.json();
 
@@ -152,7 +178,9 @@ export default function Dashboard() {
           setQuote(snapshot);
           setStatus("Connected");
           setError("");
-          setConnectMessage("Angel One connected. NIFTY live data received.");
+          setConnectMessage(
+            "Angel One connected. NIFTY live data received."
+          );
           receivedPrice = true;
           break;
         }
@@ -247,7 +275,9 @@ export default function Dashboard() {
                 placeholder="Enter 6-digit TOTP"
                 value={totp}
                 onChange={(event) =>
-                  setTotp(event.target.value.replace(/\D/g, "").slice(0, 6))
+                  setTotp(
+                    event.target.value.replace(/\D/g, "").slice(0, 6)
+                  )
                 }
                 disabled={connecting}
                 className="w-full rounded-lg border border-slate-700 bg-slate-900 px-4 py-3 text-white outline-none focus:border-cyan-500"
@@ -276,6 +306,7 @@ export default function Dashboard() {
           </div>
         )}
 
+        {/* Market Metrics */}
         <section className="grid grid-cols-2 gap-3 lg:grid-cols-5">
           <Metric
             label="NIFTY 50 LTP"
@@ -317,6 +348,7 @@ export default function Dashboard() {
           </p>
         )}
 
+        {/* NIFTY Chart */}
         <section className="card mt-5 p-3 md:p-5">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -357,6 +389,105 @@ export default function Dashboard() {
             Live price and 5-minute candle updates from Angel One.
             Historical candles are currently from Yahoo Finance.
           </p>
+        </section>
+
+        {/* Market Alerts History */}
+        <section className="card mt-5 p-4 md:p-5">
+          <div className="mb-4 flex items-center justify-between">
+            <div>
+              <h2 className="text-lg font-semibold">
+                Market Alerts
+              </h2>
+
+              <p className="muted mt-1 text-xs">
+                Latest confirmed BUY / SELL signals
+              </p>
+            </div>
+
+            <span className="rounded-full bg-slate-800 px-3 py-1 text-xs text-slate-300">
+              {alerts.length} Alerts
+            </span>
+          </div>
+
+          {alerts.length === 0 ? (
+            <div className="rounded-lg border border-slate-700 p-6 text-center">
+              <p className="text-sm text-slate-400">
+                No alerts yet
+              </p>
+
+              <p className="muted mt-1 text-xs">
+                Waiting for the next confirmed candle signal.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {alerts.map((alert, index) => (
+                <div
+                  key={`${alert.signal}-${alert.time}-${index}`}
+                  className="rounded-lg border border-slate-700 bg-slate-900/60 p-4"
+                >
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <span
+                      className={`font-bold ${
+                        alert.signal === "BUY"
+                          ? "text-emerald-400"
+                          : "text-rose-400"
+                      }`}
+                    >
+                      {alert.signal === "BUY" ? "▲ BUY" : "▼ SELL"}
+                    </span>
+
+                    <span className="text-xs text-slate-400">
+                      {new Date(
+                        Number(alert.time) < 1e12
+                          ? Number(alert.time) * 1000
+                          : Number(alert.time)
+                      ).toLocaleString("en-IN", {
+                        timeZone: "Asia/Kolkata",
+                      })}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-5">
+                    <div>
+                      <p className="muted text-xs">Entry</p>
+                      <p className="mt-1 font-semibold">
+                        {fmt(alert.entry)}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="muted text-xs">Stop Loss</p>
+                      <p className="mt-1 font-semibold text-rose-400">
+                        {fmt(alert.stopLoss)}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="muted text-xs">Target 1</p>
+                      <p className="mt-1 font-semibold text-emerald-400">
+                        {fmt(alert.target1)}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="muted text-xs">Target 2</p>
+                      <p className="mt-1 font-semibold text-emerald-400">
+                        {fmt(alert.target2)}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="muted text-xs">Target 3</p>
+                      <p className="mt-1 font-semibold text-emerald-400">
+                        {fmt(alert.target3)}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         <p className="muted mt-5 text-center text-xs">

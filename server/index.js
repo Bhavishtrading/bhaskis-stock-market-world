@@ -7,6 +7,7 @@ const { Server } = require("socket.io");
 const fs = require("fs");
 const path = require("path");
 const { SmartAPI, WebSocketV2 } = require("smartapi-javascript");
+const { sendTelegramAlert } = require("./telegramAlerts");
 
 const app = express();
 const server = http.createServer(app);
@@ -55,6 +56,378 @@ let dailyStats = {
   low: null,
   previousClose: null,
 };
+
+// ========================================
+// NIFTY WEEKLY EXPIRY PCR / OPEN INTEREST
+// ========================================
+
+const INSTRUMENT_MASTER_URL =
+  "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json";
+
+const OPTION_SNAPSHOT_MODE = 3;
+const OPTION_EXCHANGE_TYPE = 2;
+
+const optionContractsByToken = new Map();
+const optionOISnapshots = new Map();
+const optionInitialOI = new Map();
+
+let weeklyOptionContracts = [];
+let weeklyExpiry = null;
+let pcrSnapshot = null;
+let optionSubscriptionCount = 0;
+let optionReceivedCount = 0;
+let optionMasterLoadedAt = null;
+let lastPcrEmitAt = 0;
+
+function parseAngelExpiry(value) {
+  if (!/^\d{2}[A-Z]{3}\d{4}$/.test(String(value || ""))) {
+    return null;
+  }
+
+  const day = Number(value.slice(0, 2));
+
+  const monthNames = [
+    "JAN", "FEB", "MAR", "APR",
+    "MAY", "JUN", "JUL", "AUG",
+    "SEP", "OCT", "NOV", "DEC",
+  ];
+
+  const month = monthNames.indexOf(value.slice(2, 5));
+  const year = Number(value.slice(5, 9));
+
+  if (month < 0) return null;
+
+  const date = new Date(Date.UTC(year, month, day));
+
+  return date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month &&
+    date.getUTCDate() === day
+    ? date
+    : null;
+}
+
+function getTodayISTDateOnly() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+
+  const values = Object.fromEntries(
+    parts.map((part) => [part.type, part.value])
+  );
+
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+async function loadWeeklyNiftyOptionContracts() {
+  const response = await fetch(INSTRUMENT_MASTER_URL, {
+    headers: {
+      "User-Agent": "Mozilla/5.0",
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(30000),
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      `Angel instrument master HTTP ${response.status}`
+    );
+  }
+
+  const instruments = await response.json();
+
+  if (!Array.isArray(instruments)) {
+    throw new Error(
+      "Angel instrument master response is not an array."
+    );
+  }
+
+  const today = getTodayISTDateOnly();
+
+  const contracts = instruments.filter(
+    (item) =>
+      item.name === "NIFTY" &&
+      item.exch_seg === "NFO" &&
+      item.instrumenttype === "OPTIDX" &&
+      (
+        String(item.symbol || "").endsWith("CE") ||
+        String(item.symbol || "").endsWith("PE")
+      )
+  );
+
+  const expiries = [
+    ...new Set(
+      contracts.map((item) => item.expiry).filter(Boolean)
+    ),
+  ]
+    .map((expiry) => ({
+      expiry,
+      date: parseAngelExpiry(expiry),
+    }))
+    .filter(
+      (item) =>
+        item.date &&
+        item.date.toISOString().slice(0, 10) >= today
+    )
+    .sort((a, b) => a.date - b.date);
+
+  if (!expiries.length) {
+    throw new Error(
+      "No upcoming NIFTY option expiry found in Angel instrument master."
+    );
+  }
+
+  weeklyExpiry = expiries[0].expiry;
+
+  weeklyOptionContracts = contracts
+    .filter((item) => item.expiry === weeklyExpiry)
+    .map((item) => ({
+      token: String(item.token),
+      symbol: String(item.symbol),
+      strike: Number(item.strike) / 100,
+      optionType: String(item.symbol).endsWith("CE")
+        ? "CE"
+        : "PE",
+      expiry: item.expiry,
+    }))
+    .filter(
+      (item) =>
+        item.token &&
+        Number.isFinite(item.strike) &&
+        item.strike > 0
+    );
+
+  optionContractsByToken.clear();
+
+  for (const contract of weeklyOptionContracts) {
+    optionContractsByToken.set(contract.token, contract);
+  }
+
+  optionOISnapshots.clear();
+  optionInitialOI.clear();
+
+  optionSubscriptionCount = weeklyOptionContracts.length;
+  optionReceivedCount = 0;
+  optionMasterLoadedAt = new Date().toISOString();
+
+  if (!weeklyOptionContracts.length) {
+    throw new Error(
+      `No NIFTY contracts found for expiry ${weeklyExpiry}.`
+    );
+  }
+
+  console.log(
+    `NIFTY weekly expiry selected: ${weeklyExpiry}; option contracts: ${weeklyOptionContracts.length}`
+  );
+
+  return weeklyOptionContracts;
+}
+
+function calculatePcrSnapshot() {
+  if (!weeklyOptionContracts.length) return null;
+
+  const price = Number(latestPrice);
+
+  const strikes = [
+    ...new Set(
+      weeklyOptionContracts.map((item) => item.strike)
+    ),
+  ].sort((a, b) => a - b);
+
+  const step =
+    strikes.length > 1
+      ? Math.min(
+          ...strikes
+            .slice(1)
+            .map((value, index) => value - strikes[index])
+            .filter((value) => value > 0)
+        )
+      : null;
+
+  const atm =
+    Number.isFinite(price) && strikes.length
+      ? strikes.reduce(
+          (best, value) =>
+            Math.abs(value - price) < Math.abs(best - price)
+              ? value
+              : best,
+          strikes[0]
+        )
+      : null;
+
+  const atmRange =
+    step && atm !== null ? step * 10 : null;
+
+  const totals = {
+    ceOI: 0,
+    peOI: 0,
+    ceChange: 0,
+    peChange: 0,
+    receivedCE: 0,
+    receivedPE: 0,
+  };
+
+  const near = {
+    ceOI: 0,
+    peOI: 0,
+    ceChange: 0,
+    peChange: 0,
+    receivedCE: 0,
+    receivedPE: 0,
+  };
+
+  for (const contract of weeklyOptionContracts) {
+    const snapshot = optionOISnapshots.get(contract.token);
+
+    if (!snapshot) continue;
+
+    const oi = Number(snapshot.oi || 0);
+    const initialOI = Number(
+      optionInitialOI.get(contract.token) ?? oi
+    );
+    const change = oi - initialOI;
+
+    if (contract.optionType === "CE") {
+      totals.ceOI += oi;
+      totals.ceChange += change;
+      totals.receivedCE += 1;
+    } else {
+      totals.peOI += oi;
+      totals.peChange += change;
+      totals.receivedPE += 1;
+    }
+
+    if (
+      atm !== null &&
+      atmRange !== null &&
+      Math.abs(contract.strike - atm) <= atmRange
+    ) {
+      if (contract.optionType === "CE") {
+        near.ceOI += oi;
+        near.ceChange += change;
+        near.receivedCE += 1;
+      } else {
+        near.peOI += oi;
+        near.peChange += change;
+        near.receivedPE += 1;
+      }
+    }
+  }
+
+  const totalPCR =
+    totals.ceOI > 0 ? totals.peOI / totals.ceOI : null;
+
+  const nearPCR =
+    near.ceOI > 0 ? near.peOI / near.ceOI : null;
+
+  const dataStatus =
+    optionReceivedCount >= optionSubscriptionCount
+      ? "Complete"
+      : optionReceivedCount > 0
+        ? "Partial"
+        : "Waiting";
+
+  return {
+    symbol: "NIFTY",
+    expiry: weeklyExpiry,
+    underlyingPrice: Number.isFinite(price) ? price : null,
+    atmStrike: atm,
+    strikeStep: step,
+    atmRange: atmRange,
+    total: {
+      ceOI: totals.ceOI,
+      peOI: totals.peOI,
+      ceChange: totals.ceChange,
+      peChange: totals.peChange,
+      pcr: totalPCR,
+      receivedCE: totals.receivedCE,
+      receivedPE: totals.receivedPE,
+    },
+    nearATM: {
+      ceOI: near.ceOI,
+      peOI: near.peOI,
+      ceChange: near.ceChange,
+      peChange: near.peChange,
+      pcr: nearPCR,
+      receivedCE: near.receivedCE,
+      receivedPE: near.receivedPE,
+    },
+    subscribedContracts: optionSubscriptionCount,
+    receivedContracts: optionReceivedCount,
+    dataStatus,
+    instrumentMasterLoadedAt: optionMasterLoadedAt,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function publishPcrSnapshot(force = false) {
+  const now = Date.now();
+
+  if (!force && now - lastPcrEmitAt < 2000) return;
+
+  const snapshot = calculatePcrSnapshot();
+
+  if (!snapshot) return;
+
+  pcrSnapshot = snapshot;
+  lastPcrEmitAt = now;
+
+  io.emit("market:pcr", snapshot);
+}
+
+function processOptionOITick(data) {
+  const token = String(data.token || "").replace(/"/g, "");
+  const contract = optionContractsByToken.get(token);
+
+  if (!contract) return;
+
+  const oi = Number(data.open_interest ?? data.openInterest);
+
+  if (!Number.isFinite(oi) || oi < 0) return;
+
+  const isFirstTick = !optionOISnapshots.has(token);
+
+  if (isFirstTick) {
+    optionReceivedCount += 1;
+    optionInitialOI.set(token, oi);
+  }
+
+  optionOISnapshots.set(token, {
+    oi,
+    updatedAt: Date.now(),
+  });
+
+  publishPcrSnapshot();
+}
+
+function subscribeWeeklyOptions(ws) {
+  if (!weeklyOptionContracts.length) {
+    console.warn("No weekly NIFTY option contracts to subscribe.");
+    return;
+  }
+
+  const tokens = weeklyOptionContracts.map((item) => item.token);
+
+  const batchSize = 50;
+
+  for (let i = 0; i < tokens.length; i += batchSize) {
+    const batch = tokens.slice(i, i + batchSize);
+
+    ws.fetchData({
+      correlationID: `bhaski-nifty-options-${i}`,
+      action: 1,
+      mode: OPTION_SNAPSHOT_MODE,
+      exchangeType: OPTION_EXCHANGE_TYPE,
+      tokens: batch,
+    });
+  }
+
+  console.log(
+    `Subscribed to ${tokens.length} NIFTY option contracts for OI.`
+  );
+}
 
 // ========================================
 // YAHOO HISTORICAL DATA (TEMPORARY)
@@ -198,6 +571,7 @@ function processAngelTick(data) {
 
   latestPrice = price;
   latestTickTime = timestamp;
+  angelLastTickAt = Date.now();
 
   if (dailyStats.high === null || price > dailyStats.high) {
     dailyStats.high = price;
@@ -314,7 +688,6 @@ async function loadDailyStats(api) {
     console.error("Daily OHLC fetch error:", error.message);
   }
 }
-
 // ========================================
 // SAVED ANGEL ONE SESSION
 // ========================================
@@ -323,7 +696,9 @@ function readSavedRefreshToken() {
   try {
     if (!fs.existsSync(ANGEL_SESSION_FILE)) return null;
 
-    const saved = JSON.parse(fs.readFileSync(ANGEL_SESSION_FILE, "utf8"));
+    const saved = JSON.parse(
+      fs.readFileSync(ANGEL_SESSION_FILE, "utf8")
+    );
 
     return typeof saved.refreshToken === "string" && saved.refreshToken
       ? saved.refreshToken
@@ -355,7 +730,7 @@ function saveRefreshToken(refreshToken) {
 // ANGEL ONE CONNECTION + AUTO RECONNECT
 // ========================================
 
-async function connectAngel(totp = null) {
+async function connectAngelInternal(totp = null) {
   if (
     !process.env.ANGEL_API_KEY ||
     !process.env.ANGEL_CLIENT_CODE ||
@@ -375,6 +750,8 @@ async function connectAngel(totp = null) {
   }
 
   currentCandle = null;
+  angelLastTickAt = 0;
+  angelConnectedAt = 0;
 
   const api = new SmartAPI({
     api_key: process.env.ANGEL_API_KEY,
@@ -383,10 +760,11 @@ async function connectAngel(totp = null) {
   let session = null;
   const savedRefreshToken = readSavedRefreshToken();
 
-  // First try saved refresh token.
   if (savedRefreshToken) {
     try {
-      console.log("Trying to restore Angel One session using saved refresh token...");
+      console.log(
+        "Trying to restore Angel One session using saved refresh token..."
+      );
 
       const refreshed = await api.generateToken(savedRefreshToken);
 
@@ -411,7 +789,6 @@ async function connectAngel(totp = null) {
     }
   }
 
-  // If refresh token is unavailable, use TOTP.
   if (!session) {
     if (!/^\d{6}$/.test(String(totp || ""))) {
       throw new Error(
@@ -458,6 +835,13 @@ async function connectAngel(totp = null) {
 
   await loadDailyStats(api);
 
+  // Load current weekly expiry contracts dynamically.
+  try {
+    await loadWeeklyNiftyOptionContracts();
+  } catch (error) {
+    console.error("Weekly option master loading failed:", error.message);
+  }
+
   const ws = new WebSocketV2({
     clientcode: process.env.ANGEL_CLIENT_CODE,
     jwttoken: session.jwtToken,
@@ -465,7 +849,6 @@ async function connectAngel(totp = null) {
     feedtype: session.feedToken,
   });
 
-  // SDK-managed WebSocket reconnect.
   if (typeof ws.reconnection === "function") {
     ws.reconnection("simple", 5000);
   } else {
@@ -478,9 +861,14 @@ async function connectAngel(totp = null) {
     try {
       const token = String(data.token || "").replace(/"/g, "");
 
-      if (token !== NIFTY_TOKEN) return;
+      // NIFTY underlying LTP
+      if (token === NIFTY_TOKEN) {
+        processAngelTick(data);
+        return;
+      }
 
-      processAngelTick(data);
+      // NIFTY option-chain OI
+      processOptionOITick(data);
     } catch (error) {
       console.error("Tick processing error:", error.message);
     }
@@ -501,6 +889,7 @@ async function connectAngel(totp = null) {
 
   await ws.connect();
 
+  // Existing NIFTY LTP subscription.
   ws.fetchData({
     correlationID: "bhaski-nifty-live",
     action: 1,
@@ -509,13 +898,39 @@ async function connectAngel(totp = null) {
     tokens: [NIFTY_TOKEN],
   });
 
+  // Subscribe weekly options in SNAP_QUOTE mode for OI.
+  if (weeklyOptionContracts.length) {
+    try {
+      subscribeWeeklyOptions(ws);
+    } catch (error) {
+      console.error("Option subscription error:", error.message);
+    }
+  }
+
   angelSocket = ws;
+  angelConnectedAt = Date.now();
 
   console.log("Angel One WebSocket connected.");
   console.log("Automatic WebSocket reconnect: enabled (5 seconds).");
   console.log("Subscribed to NIFTY 50 LTP.");
 
   return true;
+}
+
+// Prevent overlapping manual and automatic connection attempts.
+async function connectAngel(totp = null) {
+  if (angelConnecting) {
+    console.log("Angel One connection is already in progress.");
+    return false;
+  }
+
+  angelConnecting = true;
+
+  try {
+    return await connectAngelInternal(totp);
+  } finally {
+    angelConnecting = false;
+  }
 }
 
 // ========================================
@@ -571,6 +986,33 @@ app.get("/api/snapshot", async (req, res) => {
 
   res.status(503).json({
     error: "Angel One live price not received yet. Connect Angel One first.",
+  });
+});
+
+// ========================================
+// WEEKLY NIFTY PCR API
+// ========================================
+
+app.get("/api/pcr", (req, res) => {
+  if (!weeklyExpiry) {
+    return res.status(503).json({
+      success: false,
+      error: "Weekly NIFTY option contracts are not loaded yet.",
+    });
+  }
+
+  const snapshot = calculatePcrSnapshot();
+
+  if (!snapshot) {
+    return res.status(503).json({
+      success: false,
+      error: "PCR data is not available yet.",
+    });
+  }
+
+  res.json({
+    success: true,
+    ...snapshot,
   });
 });
 
@@ -637,15 +1079,29 @@ app.get("/api/health", (req, res) => {
     historicalSource: "Yahoo Finance (temporary)",
     symbol: "NIFTY",
     interval: "5minute",
-    angelConnected: Boolean(angelSocket),
+
+    angelConnected:
+      Boolean(angelSocket) &&
+      angelLastTickAt > 0 &&
+      Date.now() - angelLastTickAt < 45000,
+
+    pcr: {
+      expiry: weeklyExpiry,
+      subscribedContracts: optionSubscriptionCount,
+      receivedContracts: optionReceivedCount,
+      available: Boolean(pcrSnapshot),
+      dataStatus: pcrSnapshot?.dataStatus || "Waiting",
+    },
+
     server: "Bhaski Stock Market World",
   });
 });
-
 // ========================================
 // SOCKET CONNECTION
 // ========================================
 
+const processedAlertKeys = new Set();
+const pendingAlertKeys = new Set();
 io.on("connection", (socket) => {
   console.log("Frontend connected:", socket.id);
 
@@ -673,10 +1129,121 @@ io.on("connection", (socket) => {
     socket.emit("market:candle", currentCandle);
   }
 
+  if (pcrSnapshot) {
+    socket.emit("market:pcr", pcrSnapshot);
+  }
+
+  socket.on("alerts:signal", async (rawAlert) => {
+    console.log('ALERT EVENT RECEIVED:', rawAlert);
+    try {
+      const signal = String(rawAlert?.signal || "").toUpperCase();
+      const entry = Number(rawAlert?.entry);
+      const stopLoss = Number(rawAlert?.stopLoss);
+      const target1 = Number(rawAlert?.target1);
+      const target2 = Number(rawAlert?.target2);
+      const target3 = Number(rawAlert?.target3);
+      const rawTime = rawAlert?.time;
+      const time = typeof rawTime === "number"
+        ? (rawTime < 1e12 ? rawTime * 1000 : rawTime)
+        : Date.parse(rawTime);
+
+      if (!["BUY", "SELL"].includes(signal)) return;
+      if (![entry, stopLoss, target1, target2, target3].every(
+        (value) => Number.isFinite(value) && value > 0
+      )) return;
+      if (!Number.isFinite(time)) return;
+
+      const key = `${signal}:${time}`;
+      if (processedAlertKeys.has(key) || pendingAlertKeys.has(key)) return;
+
+      pendingAlertKeys.add(key);
+
+      const alert = {
+        signal,
+        entry,
+        stopLoss,
+        target1,
+        target2,
+        target3,
+        time,
+      };
+
+      try {
+        await sendTelegramAlert(alert);
+        processedAlertKeys.add(key);
+
+        if (processedAlertKeys.size > 500) {
+          const oldestKey = processedAlertKeys.values().next().value;
+          processedAlertKeys.delete(oldestKey);
+        }
+
+        io.emit("market:alert", alert);
+        console.log("Telegram alert sent:", signal, new Date(time).toISOString());
+      } finally {
+        pendingAlertKeys.delete(key);
+      }
+    } catch (error) {
+      console.error("Telegram alert error:", error.message);
+    }
+  });
   socket.on("disconnect", () => {
     console.log("Frontend disconnected:", socket.id);
   });
 });
+
+// ========================================
+// ANGEL ONE FEED WATCHDOG
+// ========================================
+
+function isNiftyMarketHours() {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date());
+
+  const values = Object.fromEntries(
+    parts.map((part) => [part.type, part.value])
+  );
+
+  const minutes = Number(values.hour) * 60 + Number(values.minute);
+
+  return (
+    ["Mon", "Tue", "Wed", "Thu", "Fri"].includes(values.weekday) &&
+    minutes >= SESSION_START &&
+    minutes < SESSION_END
+  );
+}
+
+// Check every 15 seconds; reconnect only after 45 seconds without NIFTY ticks.
+// This runs only during regular NSE market hours.
+setInterval(() => {
+  if (!isNiftyMarketHours()) return;
+  if (angelConnecting) return;
+  if (!angelSocket) return;
+
+  const lastActivity = angelLastTickAt || angelConnectedAt;
+  const feedIsStale =
+    !lastActivity || Date.now() - lastActivity > 45000;
+
+  if (!feedIsStale) return;
+  if (Date.now() - lastReconnectAttempt < 60000) return;
+
+  lastReconnectAttempt = Date.now();
+
+  console.warn(
+    "Angel One NIFTY feed has been silent for 45 seconds. Starting automatic reconnect..."
+  );
+
+  connectAngel(null).catch((error) => {
+    console.error(
+      "Angel One automatic reconnect failed:",
+      error.message
+    );
+  });
+}, 15000);
 
 // ========================================
 // START SERVER
@@ -691,7 +1258,6 @@ server.listen(PORT, () => {
   console.log(`Backend: http://localhost:${PORT}`);
   console.log("-----------------------------------");
 
-  // Restore saved session after backend restart.
   connectAngel(null).catch((error) => {
     console.warn(
       "Angel One startup auto-connect skipped:",

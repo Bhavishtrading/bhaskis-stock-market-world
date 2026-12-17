@@ -5,3 +5,7 @@ node_modules
 .DS_Store
 server/.angel-session.json
 *.log
+
+# Local backup files
+*.telegram-backup-*
+*.before-AVR.js
