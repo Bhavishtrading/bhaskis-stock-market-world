@@ -1,4 +1,4 @@
-require("dotenv").config();
+﻿require("dotenv").config();
 
 const express = require("express");
 const http = require("http");
@@ -48,7 +48,15 @@ let angelConnecting = false;
 let lastReconnectAttempt = 0;
 let angelLastTickAt = 0;
 let angelConnectedAt = 0;
-let currentCandle = null;
+
+const TIMEFRAME_SECONDS = {
+  minute: 60,
+  "3minute": 180,
+  "5minute": 300,
+  "15minute": 900,
+};
+
+const currentCandles = new Map();
 
 let dailyStats = {
   open: null,
@@ -534,10 +542,10 @@ function makeThreeMinuteCandles(candles) {
 }
 
 // ========================================
-// ANGEL ONE 5-MINUTE CANDLE AGGREGATION
+// MULTI-TIMEFRAME CANDLE AGGREGATION
 // ========================================
 
-function getFiveMinuteBucket(timestamp) {
+function getTimeframeBucket(timestamp, intervalSeconds) {
   const istTimestamp = timestamp + IST_OFFSET;
   const dayStart = Math.floor(istTimestamp / 86400) * 86400;
 
@@ -549,7 +557,9 @@ function getFiveMinuteBucket(timestamp) {
   }
 
   const elapsed = istTimestamp - sessionStart;
-  const bucket = sessionStart + Math.floor(elapsed / 300) * 300;
+  const bucket =
+    sessionStart +
+    Math.floor(elapsed / intervalSeconds) * intervalSeconds;
 
   return bucket - IST_OFFSET;
 }
@@ -599,29 +609,57 @@ function processAngelTick(data) {
     source: "Angel One",
   });
 
-  const bucket = getFiveMinuteBucket(timestamp);
+  for (const [timeframe, intervalSeconds] of Object.entries(
+    TIMEFRAME_SECONDS
+  )) {
+    const bucket = getTimeframeBucket(timestamp, intervalSeconds);
 
-  if (bucket === null) return;
+    if (bucket === null) continue;
 
-  if (!currentCandle || currentCandle.time !== bucket) {
-    if (currentCandle) {
-      io.emit("market:candle:closed", currentCandle);
+    const currentCandle = currentCandles.get(timeframe);
+
+    if (!currentCandle || currentCandle.time !== bucket) {
+      if (currentCandle) {
+        io.to(`timeframe:${timeframe}`).emit(
+          "market:candle:closed",
+          {
+            ...currentCandle,
+            timeframe,
+          }
+        );
+      }
+
+      const nextCandle = {
+        time: bucket,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+      };
+
+      currentCandles.set(timeframe, nextCandle);
+
+      io.to(`timeframe:${timeframe}`).emit(
+        "market:candle",
+        {
+          ...nextCandle,
+          timeframe,
+        }
+      );
+    } else {
+      currentCandle.high = Math.max(currentCandle.high, price);
+      currentCandle.low = Math.min(currentCandle.low, price);
+      currentCandle.close = price;
+
+      io.to(`timeframe:${timeframe}`).emit(
+        "market:candle",
+        {
+          ...currentCandle,
+          timeframe,
+        }
+      );
     }
-
-    currentCandle = {
-      time: bucket,
-      open: price,
-      high: price,
-      low: price,
-      close: price,
-    };
-  } else {
-    currentCandle.high = Math.max(currentCandle.high, price);
-    currentCandle.low = Math.min(currentCandle.low, price);
-    currentCandle.close = price;
   }
-
-  io.emit("market:candle", currentCandle);
 }
 
 // ========================================
@@ -749,7 +787,7 @@ async function connectAngelInternal(totp = null) {
     angelSocket = null;
   }
 
-  currentCandle = null;
+  currentCandles.clear();
   angelLastTickAt = 0;
   angelConnectedAt = 0;
 
@@ -1078,7 +1116,7 @@ app.get("/api/health", (req, res) => {
     liveSource: "Angel One",
     historicalSource: "Yahoo Finance (temporary)",
     symbol: "NIFTY",
-    interval: "5minute",
+    supportedIntervals: Object.keys(TIMEFRAME_SECONDS),
 
     angelConnected:
       Boolean(angelSocket) &&
@@ -1125,9 +1163,35 @@ io.on("connection", (socket) => {
     });
   }
 
-  if (currentCandle) {
-    socket.emit("market:candle", currentCandle);
+  // Keep existing clients on the default 5-minute stream.
+  socket.data.timeframe = "5minute";
+  socket.join("timeframe:5minute");
+
+  const initialCandle = currentCandles.get("5minute");
+  if (initialCandle) {
+    socket.emit("market:candle", initialCandle);
   }
+
+  socket.on("market:timeframe:select", (requestedTimeframe) => {
+    const timeframe = String(requestedTimeframe || "");
+
+    if (!Object.prototype.hasOwnProperty.call(TIMEFRAME_SECONDS, timeframe)) {
+      console.warn("Ignoring unsupported chart timeframe:", requestedTimeframe);
+      return;
+    }
+
+    for (const supportedTimeframe of Object.keys(TIMEFRAME_SECONDS)) {
+      socket.leave(`timeframe:${supportedTimeframe}`);
+    }
+
+    socket.data.timeframe = timeframe;
+    socket.join(`timeframe:${timeframe}`);
+
+    const activeCandle = currentCandles.get(timeframe);
+    if (activeCandle) {
+      socket.emit("market:candle", activeCandle);
+    }
+  });
 
   if (pcrSnapshot) {
     socket.emit("market:pcr", pcrSnapshot);

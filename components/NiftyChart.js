@@ -429,18 +429,11 @@ export default function NiftyChart({ timeframe }) {
     let socket = null;
 
     async function startLiveChart() {
-      if (timeframe !== "5minute") {
-        setMessage(
-          "Angel One live integration currently supports 5-minute candles only."
-        );
-        return;
-      }
-
       setMessage("Loading historical candles...");
 
       try {
         const response = await fetch(
-          `${SERVER}/api/history?interval=5minute`
+          `${SERVER}/api/history?interval=${encodeURIComponent(timeframe || "5minute")}`
         );
 
         const data = await response.json();
@@ -474,7 +467,10 @@ export default function NiftyChart({ timeframe }) {
 
         socket.on("connect", () => {
           if (!cancelled) {
-            setMessage("Connected to live feed. Waiting for market ticks...");
+            socket.emit("market:timeframe:select", timeframe || "5minute");
+            setMessage(
+              `Connected to live feed (${timeframe || "5minute"}). Waiting for market ticks...`
+            );
           }
         });
 
