@@ -6,6 +6,7 @@ const cors = require("cors");
 const { Server } = require("socket.io");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { SmartAPI, WebSocketV2 } = require("smartapi-javascript");
 const { sendTelegramAlert } = require("./telegramAlerts");
 
@@ -27,10 +28,82 @@ app.use(
       "http://localhost:3005",
       "https://bhaskis-stock-market-world.vercel.app",
     ],
+    allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
 
 app.use(express.json());
+// ========================================
+// WEBSITE BACKEND AUTHENTICATION
+// ========================================
+
+function verifyBackendToken(token) {
+  try {
+    if (!token || typeof token !== "string") return false;
+
+    const parts = token.split(".");
+    if (parts.length !== 2) return false;
+
+    const [encoded, signature] = parts;
+
+    const secret = process.env.AUTH_SESSION_SECRET;
+    if (!secret) {
+      console.error("AUTH_SESSION_SECRET is missing.");
+      return false;
+    }
+
+    const expected = crypto
+      .createHmac("sha256", secret)
+      .update(encoded)
+      .digest();
+
+    const received = Buffer.from(signature, "base64url");
+
+    if (
+      received.length !== expected.length ||
+      !crypto.timingSafeEqual(received, expected)
+    ) {
+      return false;
+    }
+
+    const payload = JSON.parse(
+      Buffer.from(encoded, "base64url").toString("utf8")
+    );
+
+    const now = Math.floor(Date.now() / 1000);
+
+    return (
+      payload.aud === "bhaski-render-api" &&
+      Number.isFinite(payload.iat) &&
+      Number.isFinite(payload.exp) &&
+      payload.iat <= now &&
+      payload.exp > now &&
+      payload.exp - payload.iat <= 10 * 60
+    );
+  } catch {
+    return false;
+  }
+}
+
+function backendAuthMiddleware(req, res, next) {
+  const authorization = req.headers.authorization || "";
+
+  const token = authorization.startsWith("Bearer ")
+    ? authorization.slice(7)
+    : null;
+
+  if (!verifyBackendToken(token)) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized. Website OTP login required.",
+    });
+  }
+
+  next();
+}
+
+// Protect all backend API routes.
+app.use("/api", backendAuthMiddleware);
 
 const io = new Server(server, {
   cors: {
@@ -38,6 +111,7 @@ const io = new Server(server, {
       "http://localhost:3005",
       "https://bhaskis-stock-market-world.vercel.app",
     ],
+    allowedHeaders: ["Content-Type", "Authorization"],
   },
 });
 
@@ -1140,6 +1214,19 @@ app.get("/api/health", (req, res) => {
 
 const processedAlertKeys = new Set();
 const pendingAlertKeys = new Set();
+// ========================================
+// SOCKET.IO AUTHENTICATION
+// ========================================
+
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
+
+  if (!verifyBackendToken(token)) {
+    return next(new Error("Unauthorized: OTP login required."));
+  }
+
+  next();
+});
 io.on("connection", (socket) => {
   console.log("Frontend connected:", socket.id);
 

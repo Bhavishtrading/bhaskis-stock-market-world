@@ -17,6 +17,8 @@
     "kiteconnect": "^5.0.1",
     "lightweight-charts": "^5.0.9",
     "next": "16.2.10",
+    "otpauth": "^9.6.0",
+    "qrcode": "^1.5.4",
     "react": "19.2.4",
     "react-dom": "19.2.4",
     "smartapi-javascript": "^1.0.27",

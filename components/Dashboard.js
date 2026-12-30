@@ -4,6 +4,7 @@
 import { useEffect, useState } from "react";
 import { io } from "socket.io-client";
 import NiftyChart from "./NiftyChart";
+import { getBackendToken } from "../lib/clientAuth";
 
 const SERVER =
   process.env.NEXT_PUBLIC_SERVER_URL || "http://localhost:5005";
@@ -27,13 +28,25 @@ export default function Dashboard() {
   const [connecting, setConnecting] = useState(false);
   const [connectMessage, setConnectMessage] = useState("");
 
+  // ========================================
+  // AUTHENTICATED SNAPSHOT + SOCKET CONNECTION
+  // ========================================
+
   useEffect(() => {
     let active = true;
+    let socket = null;
+    let snapshotTimer = null;
+    let tokenRefreshTimer = null;
 
     async function loadSnapshot() {
       try {
+        const token = await getBackendToken();
+
         const response = await fetch(`${SERVER}/api/snapshot`, {
           cache: "no-store",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
         });
 
         const data = await response.json();
@@ -57,69 +70,110 @@ export default function Dashboard() {
       }
     }
 
-    loadSnapshot();
+    async function startConnection() {
+      try {
+        const token = await getBackendToken();
 
-    // Check live snapshot periodically
-    const snapshotTimer = setInterval(loadSnapshot, 5000);
+        if (!active) return;
 
-    const socket = io(SERVER, {
-      transports: ["websocket", "polling"],
-      reconnection: true,
-    });
+        await loadSnapshot();
 
-    socket.on("connect", () => {
-      if (active) {
-        setError("");
+        if (!active) return;
+
+        socket = io(SERVER, {
+          transports: ["websocket", "polling"],
+          reconnection: true,
+          auth: { token },
+        });
+
+        socket.on("connect", () => {
+          if (active) {
+            setError("");
+          }
+        });
+
+        socket.on("connect_error", (err) => {
+          if (active) {
+            setError(`Backend connection: ${err.message}`);
+          }
+        });
+
+        socket.on("disconnect", () => {
+          if (active) {
+            setStatus("Reconnecting");
+          }
+        });
+
+        socket.on("market:quote", (data) => {
+          if (!active) return;
+
+          setQuote((previous) => ({
+            ...previous,
+            ...data,
+          }));
+
+          setStatus("Connected");
+          setError("");
+        });
+
+        socket.on("market:alert", (data) => {
+          if (!active || !data) return;
+
+          setAlerts((previous) => {
+            const exists = previous.some(
+              (item) =>
+                item.signal === data.signal &&
+                Number(item.time) === Number(data.time)
+            );
+
+            if (exists) return previous;
+
+            return [data, ...previous].slice(0, 10);
+          });
+        });
+
+        // Refresh snapshot every 5 seconds.
+        snapshotTimer = setInterval(loadSnapshot, 5000);
+
+        // Refresh backend token before its 10-minute expiry.
+        tokenRefreshTimer = setInterval(async () => {
+          try {
+            const newToken = await getBackendToken(true);
+
+            if (!active || !socket) return;
+
+            socket.auth = { token: newToken };
+            socket.disconnect();
+            socket.connect();
+          } catch (err) {
+            if (active) {
+              setError(err.message);
+            }
+          }
+        }, 9 * 60 * 1000);
+      } catch (err) {
+        if (active) {
+          setStatus("Not Connected");
+          setError(err.message);
+        }
       }
-    });
+    }
 
-    socket.on("connect_error", (err) => {
-      if (active) {
-        setError(`Backend connection: ${err.message}`);
-      }
-    });
-
-    socket.on("disconnect", () => {
-      if (active && !quote) {
-        setStatus("Reconnecting");
-      }
-    });
-
-    socket.on("market:quote", (data) => {
-      if (!active) return;
-
-      setQuote((previous) => ({
-        ...previous,
-        ...data,
-      }));
-
-      setStatus("Connected");
-      setError("");
-    });
-
-    // Receive confirmed market alerts from backend
-    socket.on("market:alert", (data) => {
-      if (!active || !data) return;
-
-      setAlerts((previous) => {
-        const exists = previous.some(
-          (item) =>
-            item.signal === data.signal &&
-            Number(item.time) === Number(data.time)
-        );
-
-        if (exists) return previous;
-
-        return [data, ...previous].slice(0, 10);
-      });
-    });
+    startConnection();
 
     return () => {
       active = false;
-      clearInterval(snapshotTimer);
-      socket.disconnect();
+
+      if (snapshotTimer) clearInterval(snapshotTimer);
+      if (tokenRefreshTimer) clearInterval(tokenRefreshTimer);
+
+      socket?.disconnect();
     };
   }, []);
+
+  // ========================================
+  // ANGEL ONE CONNECTION
+  // ========================================
 
   async function connectAngelOne(event) {
     event.preventDefault();
@@ -135,10 +189,14 @@ export default function Dashboard() {
     setStatus("Connecting");
 
     try {
+      // Website session nundi backend token
+      const token = await getBackendToken();
+
       const response = await fetch(`${SERVER}/api/angel/connect`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ totp }),
       });
@@ -154,6 +212,7 @@ export default function Dashboard() {
       }
 
       setTotp("");
+
       setConnectMessage(
         data.message ||
           "Angel One login successful. Waiting for live NIFTY data..."
@@ -169,6 +228,9 @@ export default function Dashboard() {
           `${SERVER}/api/snapshot`,
           {
             cache: "no-store",
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
           }
         );
 
@@ -178,9 +240,11 @@ export default function Dashboard() {
           setQuote(snapshot);
           setStatus("Connected");
           setError("");
+
           setConnectMessage(
             "Angel One connected. NIFTY live data received."
           );
+
           receivedPrice = true;
           break;
         }
@@ -188,6 +252,7 @@ export default function Dashboard() {
 
       if (!receivedPrice) {
         setStatus("Waiting for live data");
+
         setConnectMessage(
           "Login request accepted, but NIFTY live price has not arrived yet. Please check during market hours."
         );

@@ -12,6 +12,7 @@ import {
 
 import { calculateIndicators } from "../../utils/indicatorEngine";
 import { calculateAVRTrend } from "../../src/utils/avrTrendEngine";
+import { getBackendToken } from "../../lib/clientAuth";
 
 const SERVER =
   process.env.NEXT_PUBLIC_SERVER_URL || "http://localhost:5005";
@@ -159,7 +160,10 @@ export default function MarketReplay() {
 
   const currentCandle = dayCandles[currentIndex] || null;
 
-  // Load historical 1-minute data
+  // ========================================
+  // LOAD HISTORICAL DATA WITH AUTHENTICATION
+  // ========================================
+
   useEffect(() => {
     let cancelled = false;
 
@@ -168,9 +172,19 @@ export default function MarketReplay() {
       setError("");
 
       try {
+        // Get authenticated backend token
+        const token = await getBackendToken();
+
+        if (cancelled) return;
+
         const response = await fetch(
           `${SERVER}/api/history?interval=minute`,
-          { cache: "no-store" }
+          {
+            cache: "no-store",
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          }
         );
 
         const data = await response.json();

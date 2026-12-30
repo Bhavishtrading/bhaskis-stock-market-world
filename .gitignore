@@ -9,3 +9,4 @@ server/.angel-session.json
 # Local backup files
 *.telegram-backup-*
 *.before-AVR.js
+website-auth-setup.png

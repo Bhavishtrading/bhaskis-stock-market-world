@@ -10,6 +10,7 @@ import {
   createSeriesMarkers,
 } from "lightweight-charts";
 import { io } from "socket.io-client";
+import { getBackendToken } from "../lib/clientAuth";
 import { calculateIndicators } from "../utils/indicatorEngine";
 import { calculateAVRTrend } from "../src/utils/avrTrendEngine";
 
@@ -39,6 +40,7 @@ function getISTDate(time) {
   }).formatToParts(new Date(time * 1000));
 
   const values = {};
+
   parts.forEach((part) => {
     values[part.type] = part.value;
   });
@@ -423,17 +425,33 @@ export default function NiftyChart({ timeframe }) {
     };
   }, []);
 
-  // LOAD HISTORY + LIVE DATA
+  // ========================================
+  // LOAD HISTORY + AUTHENTICATED LIVE DATA
+  // ========================================
+
   useEffect(() => {
     let cancelled = false;
     let socket = null;
+    let tokenRefreshTimer = null;
 
     async function startLiveChart() {
       setMessage("Loading historical candles...");
 
       try {
+        // Get backend authentication token
+        const token = await getBackendToken();
+
+        if (cancelled) return;
+
+        // Load historical candles with authentication
         const response = await fetch(
-          `${SERVER}/api/history?interval=${encodeURIComponent(timeframe || "5minute")}`
+          `${SERVER}/api/history?interval=${encodeURIComponent(timeframe || "5minute")}`,
+          {
+            cache: "no-store",
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          }
         );
 
         const data = await response.json();
@@ -451,23 +469,32 @@ export default function NiftyChart({ timeframe }) {
         if (candlesRef.current.length > 0) {
           updateIndicators(candlesRef.current);
           chartRef.current?.timeScale().fitContent();
-          setMessage("Historical candles loaded. Waiting for live feed...");
+
+          setMessage(
+            "Historical candles loaded. Waiting for live feed..."
+          );
         } else {
           setMessage("No historical candles available.");
         }
 
+        // Socket.IO authenticated connection
         socket = io(SERVER, {
           transports: ["websocket", "polling"],
           reconnection: true,
           reconnectionAttempts: Infinity,
           reconnectionDelay: 2000,
+          auth: { token },
         });
 
         socketRef.current = socket;
 
         socket.on("connect", () => {
           if (!cancelled) {
-            socket.emit("market:timeframe:select", timeframe || "5minute");
+            socket.emit(
+              "market:timeframe:select",
+              timeframe || "5minute"
+            );
+
             setMessage(
               `Connected to live feed (${timeframe || "5minute"}). Waiting for market ticks...`
             );
@@ -633,6 +660,24 @@ export default function NiftyChart({ timeframe }) {
             setMessage("Angel One disconnected. Reconnecting...");
           }
         });
+
+        // Refresh backend token before its 10-minute expiry
+        tokenRefreshTimer = setInterval(async () => {
+          try {
+            const newToken = await getBackendToken(true);
+
+            if (cancelled || !socket) return;
+
+            socket.auth = { token: newToken };
+            socket.disconnect();
+            socket.connect();
+          } catch (error) {
+            if (!cancelled) {
+              setMessage(`Authentication error: ${error.message}`);
+            }
+          }
+        }, 9 * 60 * 1000);
+
       } catch (error) {
         if (!cancelled) {
           setMessage(error.message);
@@ -646,6 +691,10 @@ export default function NiftyChart({ timeframe }) {
 
     return () => {
       cancelled = true;
+
+      if (tokenRefreshTimer) {
+        clearInterval(tokenRefreshTimer);
+      }
 
       if (socket) {
         socket.removeAllListeners();
